@@ -30,6 +30,8 @@ async function save() {
       profitLensOrigin: $('origin').value.trim().replace(/\/+$/, '') || 'https://profitlens.my',
       days,
       push: $('push').checked,
+      autoSync: $('auto-sync').checked,
+      autoSyncTime: /^\d{2}:\d{2}$/.test($('auto-sync-time').value) ? $('auto-sync-time').value : '06:30',
       updateSource: {
         owner: $('owner').value.trim(),
         repo: $('repo').value.trim(),
@@ -432,6 +434,25 @@ async function install() {
   }
 }
 
+/** The daily run's next time and how the last one went. */
+async function renderAutoSync() {
+  const a = await send({ type: 'getAutoSync' });
+  if (!a || a.error) return;
+  const when = (ms) => new Date(ms).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const parts = [];
+  parts.push(a.enabled && a.nextAutoSync ? `Next run: ${when(a.nextAutoSync)}.` : 'Off.');
+  if (a.lastAutoSync) {
+    const l = a.lastAutoSync;
+    parts.push(
+      `Last automatic run ${when(l.at)}: ` +
+        (l.ok ? 'all reports sent to ProfitLens.' : `failed — ${l.failed.join('; ')}.`) +
+        (l.reported ? '' : ` ProfitLens was not told (${l.reportError}).`) +
+        (l.alerted ? ' A Telegram alert was sent.' : '')
+    );
+  }
+  $('auto-sync-status').textContent = parts.join(' ');
+}
+
 document.addEventListener('DOMContentLoaded', async () => {
   $('version').textContent = chrome.runtime.getManifest().version;
 
@@ -439,13 +460,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   $('origin').value = settings.profitLensOrigin;
   $('days').value = settings.days;
   $('push').checked = settings.push;
+  $('auto-sync').checked = settings.autoSync;
+  $('auto-sync-time').value = settings.autoSyncTime;
   $('owner').value = settings.updateSource.owner;
   $('repo').value = settings.updateSource.repo;
   $('branch').value = settings.updateSource.branch;
 
-  for (const id of ['origin', 'days', 'push', 'owner', 'repo', 'branch']) {
+  for (const id of ['origin', 'days', 'push', 'auto-sync', 'auto-sync-time', 'owner', 'repo', 'branch']) {
     $(id).addEventListener('change', save);
   }
+  renderAutoSync();
+  setInterval(renderAutoSync, 5000);
+  $('auto-sync-now').addEventListener('click', async () => {
+    $('auto-sync-now').disabled = true;
+    await send({ type: 'runScheduledNow' });
+    $('auto-sync-status').textContent = 'Running all reports… this takes a few minutes.';
+    setTimeout(() => { $('auto-sync-now').disabled = false; }, 60000);
+  });
 
   $('check').addEventListener('click', async () => {
     $('update-status').textContent = 'Checking…';

@@ -1,7 +1,7 @@
 {
-  "version": "1.15.0",
+  "version": "1.16.0",
   "notes": [
-    "Failed deliveries: three months of orders each run, one export a month, so a parcel ordered over 30 days ago and still not back reaches ProfitLens"
+    "Every day by itself: at 06:30 it syncs all reports without anyone pressing Sync (change the time or turn it off in Options). If SiteGiant is logged out, ProfitLens tells you on Telegram."
   ],
   "files": [
     "README.md",

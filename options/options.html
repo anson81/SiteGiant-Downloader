@@ -71,6 +71,27 @@
       </section>
 
       <section>
+        <h2>Every day, by itself</h2>
+
+        <label class="field checkbox">
+          <input id="auto-sync" type="checkbox" />
+          <span>Sync all reports every day without pressing anything</span>
+        </label>
+        <label class="field">
+          <span>At (this computer's time)</span>
+          <input id="auto-sync-time" type="time" />
+          <small
+            >Chrome must be open on this computer, logged in to SiteGiant and ProfitLens. If Chrome
+            was closed at that time, it runs as soon as Chrome opens. If SiteGiant is logged out,
+            ProfitLens sends you a Telegram message; if nothing arrives by 08:00, it tells you too.
+            No reports folder is needed: the files go to ProfitLens either way.</small
+          >
+        </label>
+        <p id="auto-sync-status" class="hint"></p>
+        <button id="auto-sync-now" type="button">Run it now (test)</button>
+      </section>
+
+      <section>
         <h2>Updates</h2>
         <p id="update-status" class="status">Checking…</p>
 

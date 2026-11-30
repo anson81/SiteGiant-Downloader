@@ -111,12 +111,31 @@
     };
   }
 
+  /**
+   * How a scheduled run went (v1.16.0). ProfitLens sends a failed one to the
+   * seller on Telegram — a logged-out SiteGiant must not fail in silence.
+   */
+  async function reportRun({ run }) {
+    const token = await getAccessToken();
+    const res = await fetch('/api/import/sitegiant-run', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(run),
+    });
+    if (!res.ok) throw new Error(await readError(res));
+    const json = await res.json().catch(() => null);
+    return json?.data || { recorded: true };
+  }
+
   async function handle(msg) {
     switch (msg.type) {
       case 'ping':
         return { ok: true, url: location.href };
       case 'push':
         return push(msg);
+      case 'reportRun':
+        return reportRun(msg);
       default:
         return { error: `Unknown command: ${msg.type}` };
     }

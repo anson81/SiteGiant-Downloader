@@ -88,6 +88,10 @@ const DEFAULTS = {
   maxDays: 31,
   push: true,
   updateSource: { owner: 'anson81', repo: 'SiteGiant-Downloader', branch: 'main' },
+  // The daily run (v1.16.0): every report, once a day, without anyone pressing
+  // Sync. Local time of this computer (Malaysia on the office PC).
+  autoSync: true,
+  autoSyncTime: '06:30',
 };
 
 /* ------------------------------------------------------------------ *
@@ -155,6 +159,8 @@ async function getSettings() {
     'lastOrdersExport',
     'lastReturnsExport',
     'lastFailedDeliveryExport',
+    'autoSync',
+    'autoSyncTime',
   ]);
   return {
     profitLensOrigin: stored.profitLensOrigin || DEFAULTS.profitLensOrigin,
@@ -165,6 +171,8 @@ async function getSettings() {
     lastOrdersExport: stored.lastOrdersExport || null,
     lastReturnsExport: stored.lastReturnsExport || null,
     lastFailedDeliveryExport: stored.lastFailedDeliveryExport || null,
+    autoSync: stored.autoSync !== false,
+    autoSyncTime: /^\d{2}:\d{2}$/.test(stored.autoSyncTime || '') ? stored.autoSyncTime : DEFAULTS.autoSyncTime,
   };
 }
 
@@ -1184,7 +1192,7 @@ async function pushToProfitLens(report, filename, base64, settings) {
 /* ------------------------------------------------------------------ *
  * The run.
  * ------------------------------------------------------------------ */
-async function runReports(ids, { month } = {}) {
+async function runReports(ids, { month, trigger = 'manual' } = {}) {
   if (state.running) return publicState();
 
   const settings = await getSettings();
@@ -1324,7 +1332,7 @@ async function runReports(ids, { month } = {}) {
     await chrome.storage.local.set({ lastSuccessfulPush: new Date().toISOString() });
   }
 
-  await recordHistory({ month, days: month ? null : windowDays(settings), selected });
+  await recordHistory({ month, days: month ? null : windowDays(settings), selected, trigger });
 
   state.running = false;
   state.finishedAt = Date.now();
@@ -1347,9 +1355,10 @@ const HISTORY_LIMIT = 60;
  * Records what was ASKED FOR and what came back, including failures — a run that
  * errored is exactly the one you need to see again.
  */
-async function recordHistory({ month, days, selected }) {
+async function recordHistory({ month, days, selected, trigger = 'manual' }) {
   const entry = {
     at: Date.now(),
+    trigger,
     month: month ?? null,
     days: days ?? null,
     folder: state.folder,
@@ -1468,6 +1477,123 @@ async function checkUpdate() {
 }
 
 /* ------------------------------------------------------------------ *
+ * The daily run (v1.16.0, 30 Nov 2026).
+ *
+ * Every report, once a day at autoSyncTime, in this Chrome — the one that holds
+ * the SiteGiant login — without anyone pressing Sync. chrome.alarms is the only
+ * timer that survives the service worker going to sleep. Chrome may drop alarms
+ * when it restarts, so the alarm is re-armed on every start, and a start after
+ * the time on a day that has not run yet runs it then (Chrome was closed at
+ * 06:30, or the PC was off).
+ *
+ * The run is the same runReports a click starts, so the reuse rules (a recent
+ * export is reused, not rebuilt) and ProfitLens's own de-duplication hold.
+ * Afterwards it tells ProfitLens how it went; a failed scheduled run — SiteGiant
+ * logged out, above all — goes to the seller on Telegram from there. When
+ * ProfitLens itself is logged out the report cannot be sent, and ProfitLens's
+ * 08:00 check notices that no orders arrived instead.
+ * ------------------------------------------------------------------ */
+const DAILY_ALARM = 'dailySync';
+const CATCH_UP_ALARM = 'dailySyncCatchUp';
+const RETRY_ALARM = 'dailySyncRetry';
+
+function localDay(d = new Date()) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** The next time of day `hh:mm` from `now`, local time. */
+function nextDailyAt(time, now = new Date()) {
+  const [h, m] = time.split(':').map(Number);
+  const t = new Date(now);
+  t.setHours(h, m, 0, 0);
+  if (t <= now) t.setDate(t.getDate() + 1);
+  return t.getTime();
+}
+
+/** Today's run time has passed and today has not run: a start should catch up. */
+function dueToday(settings, lastAutoSyncDay, now = new Date()) {
+  if (!settings.autoSync || lastAutoSyncDay === localDay(now)) return false;
+  const [h, m] = settings.autoSyncTime.split(':').map(Number);
+  const t = new Date(now);
+  t.setHours(h, m, 0, 0);
+  return now >= t;
+}
+
+async function scheduleDaily({ catchUp = false } = {}) {
+  const settings = await getSettings();
+  await chrome.alarms.clear(DAILY_ALARM);
+  await chrome.alarms.clear(CATCH_UP_ALARM);
+  if (!settings.autoSync) {
+    await chrome.storage.local.set({ nextAutoSync: null });
+    return null;
+  }
+  const when = nextDailyAt(settings.autoSyncTime);
+  chrome.alarms.create(DAILY_ALARM, { when, periodInMinutes: 24 * 60 });
+  await chrome.storage.local.set({ nextAutoSync: when });
+  if (catchUp) {
+    const { lastAutoSyncDay } = await chrome.storage.local.get('lastAutoSyncDay');
+    // A minute's grace so Chrome and the SiteGiant session are up first.
+    if (dueToday(settings, lastAutoSyncDay)) chrome.alarms.create(CATCH_UP_ALARM, { delayInMinutes: 1 });
+  }
+  return when;
+}
+
+/** Tells ProfitLens how a run went. Never throws: a failed report is logged in history only. */
+async function reportRun(settings, run) {
+  try {
+    const tabId = await ensureProfitLensTab(settings.profitLensOrigin.replace(/\/+$/, ''));
+    const res = await chrome.tabs.sendMessage(tabId, { type: 'reportRun', run });
+    return res && !res.error ? { ok: true, ...res } : { ok: false, error: res?.error || 'no answer' };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * The scheduled run. `force` (Options → Run it now) runs even if today already
+ * ran, so the whole path — export, push, report — can be tried on demand.
+ */
+async function runScheduled({ force = false } = {}) {
+  const settings = await getSettings();
+  if (!settings.autoSync && !force) return { skipped: 'off' };
+  const today = localDay();
+  const { lastAutoSyncDay } = await chrome.storage.local.get('lastAutoSyncDay');
+  if (!force && lastAutoSyncDay === today) return { skipped: 'already ran today' };
+  if (state.running) {
+    // Someone pressed Sync at the same moment: try again in ten minutes.
+    chrome.alarms.create(RETRY_ALARM, { delayInMinutes: 10 });
+    return { skipped: 'busy' };
+  }
+  // Marked before running, so a crash mid-run is not repeated every start.
+  await chrome.storage.local.set({ lastAutoSyncDay: today });
+  const startedAt = new Date().toISOString();
+  await runReports(REPORTS.map((r) => r.id), { trigger: 'scheduled' });
+  const results = Object.entries(state.results).map(([id, r]) => ({ id, status: r.status, message: r.message || '' }));
+  const reported = settings.push
+    ? await reportRun(settings, { trigger: 'scheduled', version: currentVersion(), startedAt, results })
+    : { ok: false, error: 'push to ProfitLens is off' };
+  const lastAutoSync = {
+    at: Date.now(),
+    ok: results.every((r) => r.status === 'done'),
+    failed: results.filter((r) => r.status !== 'done').map((r) => `${r.id}: ${r.message}`),
+    reported: reported.ok,
+    reportError: reported.ok ? null : reported.error,
+    alerted: reported.alerted === true,
+  };
+  await chrome.storage.local.set({ lastAutoSync });
+  return lastAutoSync;
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (![DAILY_ALARM, CATCH_UP_ALARM, RETRY_ALARM].includes(alarm.name)) return;
+  runScheduled().catch(() => {});
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  scheduleDaily({ catchUp: true }).catch(() => {});
+});
+
+/* ------------------------------------------------------------------ *
  * Messages.
  * ------------------------------------------------------------------ */
 async function handle(msg) {
@@ -1538,7 +1664,17 @@ async function handle(msg) {
       return getSettings();
     case 'saveSettings':
       await chrome.storage.local.set(msg.values || {});
+      await scheduleDaily();
       return getSettings();
+    case 'getAutoSync': {
+      const settings = await getSettings();
+      const stored = await chrome.storage.local.get(['nextAutoSync', 'lastAutoSync', 'lastAutoSyncDay']);
+      return { enabled: settings.autoSync, time: settings.autoSyncTime, ...stored };
+    }
+    case 'runScheduledNow':
+      // Answer at once; the run takes a few minutes and reports in getAutoSync.
+      runScheduled({ force: true }).catch(() => {});
+      return { started: true };
     default:
       return { error: `Unknown command: ${msg.type}` };
   }
@@ -1564,4 +1700,7 @@ chrome.runtime.onInstalled.addListener(() => {
   });
   migrateSettings().catch(() => {});
   checkUpdate();
+  // After an install or update: arm the daily run, and catch today up if its
+  // time has passed (so installing it doubles as its first run).
+  scheduleDaily({ catchUp: true }).catch(() => {});
 });
