@@ -521,20 +521,66 @@
     );
   }
 
+  /** The visible text of a radio's option, e.g. "Order info with products". */
+  function radioLabel(radio) {
+    const label = radio.closest('label') || (radio.id && document.querySelector(`label[for="${radio.id}"]`));
+    return squash(label ? label.textContent : radio.parentElement && radio.parentElement.textContent);
+  }
+
+  /**
+   * Finds a radio by its value, or failing that by its label text. SiteGiant
+   * renames labels ("Order Info with Products" became "Order info with
+   * products" on 16 Dec 2026) more often than it renames values, so the value
+   * leads and the label is the fallback.
+   */
+  function findRadio(modal, value, labelRe) {
+    const radios = Array.from(modal.querySelectorAll('input[type=radio]')).filter((r) => !r.disabled);
+    return (
+      radios.find((r) => r.value === value) ||
+      (labelRe ? radios.find((r) => labelRe.test(radioLabel(r))) : null) ||
+      null
+    );
+  }
+
   /**
    * Ticks a radio inside the dialog if it is not already on. Shared by every
    * export: the value attributes differ, the dance does not.
+   *
+   * 16 Dec 2026: SiteGiant's new radios (an sr-only <input> inside a <label>)
+   * ignore a scripted click on the LABEL - it reports success and nothing is
+   * ticked. A click on the input itself works. So the input goes first, the
+   * label and the drawn circle are fallbacks, and each try gets time to settle
+   * before the next, rather than one try and a 200 ms verdict.
    */
-  async function chooseRadio(modal, value, what) {
-    const radio = await waitFor(
-      () => modal.querySelector(`input[type=radio][value="${value}"]`),
-      { label: what }
-    );
-    if (!radio.checked) {
-      fullClick(radio.closest('label') || radio);
-      await sleep(200);
+  async function chooseRadio(modal, value, what, labelRe) {
+    let radio;
+    try {
+      radio = await waitFor(() => findRadio(modal, value, labelRe), { timeout: 10000, label: what });
+    } catch (_) {
+      const seen = Array.from(modal.querySelectorAll('input[type=radio]'))
+        .map(radioLabel)
+        .filter(Boolean);
+      throw new Error(
+        `SiteGiant's export dialog no longer offers ${what}` +
+          (seen.length ? ` - it shows: ${seen.join(', ')}` : ' - it shows no options at all') +
+          '. The extension needs an update.'
+      );
     }
-    if (!radio.checked) throw new Error(`Could not select ${what}`);
+
+    const label = radio.closest('label');
+    const tries = [
+      () => radio.click(),
+      () => label && fullClick(label),
+      () => label && label.firstElementChild && fullClick(label.firstElementChild),
+    ];
+    for (const attempt of tries) {
+      if (radio.checked) break;
+      attempt();
+      await waitFor(() => radio.checked, { timeout: 1500, interval: 100, label: what }).catch(() => null);
+    }
+    if (!radio.checked) {
+      throw new Error(`Could not select ${what} - the option is there but would not tick. The extension needs an update.`);
+    }
     return radio;
   }
 
@@ -544,10 +590,10 @@
    * so the walk in pickRange() is written once.
    */
   async function setExportDates(modal, startISO, endISO) {
-    const byRange = modal.querySelector('input[type=radio][value="dateRange"]');
-    if (byRange && !byRange.checked) {
-      fullClick(byRange.closest('label') || byRange);
-      await sleep(200);
+    // Already on by default in both dialogs; tick it only when it is offered
+    // and off. A dialog without it falls through to the date fields check.
+    if (findRadio(modal, 'dateRange', /by date range/i)) {
+      await chooseRadio(modal, 'dateRange', '"Export by date range"', /by date range/i);
     }
 
     const startInput = modal.querySelector('input[placeholder="Start Date" i]');
@@ -569,7 +615,7 @@
 
     // "Order Info with Products". Without this the export carries no line
     // items, so no SKUs, so ProfitLens would import revenue with no cost.
-    await chooseRadio(modal, 'withProduct', '"Order Info with Products"');
+    await chooseRadio(modal, 'withProduct', '"Order info with products"', /^order info with products?$/i);
 
     // Export by date range rather than current selection or filter results.
     await setExportDates(modal, startISO, endISO);
@@ -707,7 +753,7 @@
     // "Order return info with products". The plain "info" export has no iSKU,
     // Returned Quantity or Restored Quantity, which ProfitLens needs to cost
     // what came back.
-    await chooseRadio(modal, 'productInfo', '"Order return info with products"');
+    await chooseRadio(modal, 'productInfo', '"Order return info with products"', /return info with products?/i);
 
     await setExportDates(modal, startISO, endISO);
 

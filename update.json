@@ -1,7 +1,7 @@
 {
-  "version": "1.16.0",
+  "version": "1.16.1",
   "notes": [
-    "Every day by itself: at 06:30 it syncs all reports without anyone pressing Sync (change the time or turn it off in Options). If SiteGiant is logged out, ProfitLens tells you on Telegram."
+    "Orders download works again: SiteGiant changed its export window on 16 Dec, and the extension now picks \"Order info with products\" there again."
   ],
   "files": [
     "README.md",
