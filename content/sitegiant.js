@@ -360,15 +360,33 @@
     // as "SiteGiant would not accept 2026-09-16" — a date it accepts happily.
     for (let attempt = 0; attempt < 4; attempt += 1) {
       fullClick(input);
+      // A click alone does not always move the calendar to this field. Seen
+      // live 22 Dec 2026: after an end-date pick the END box stayed active,
+      // so every day before the current start stayed greyed out and the start
+      // pick failed with "would not accept 2026-10-24 ... earliest 2026-11-01".
+      // Focusing the box is what makes the calendar switch.
+      if (typeof input.focus === 'function') input.focus();
       try {
         await waitFor(openPicker, { timeout: 5000, label: 'the date picker' });
       } catch (_) {
         continue;
       }
       await sleep(300);
+      await waitFor(() => fieldActive(input), { timeout: 1500, interval: 100, label: 'the date field' }).catch(() => null);
       if (openPicker()) return scrollToMonth(month);
     }
     throw new Error("SiteGiant's calendar kept closing before a date could be picked");
+  }
+
+  /**
+   * Whether the range calendar is picking for this box. The active box's
+   * wrapper carries `ant-picker-input-active`; a page without that class
+   * gives no answer, so it counts as yes.
+   */
+  function fieldActive(input) {
+    const wrap = input.parentElement;
+    if (!wrap || !wrap.classList || !wrap.classList.contains('ant-picker-input')) return true;
+    return wrap.classList.contains('ant-picker-input-active');
   }
 
   /** Takes a date if the picker allows it. Returns false if it is refused. */
@@ -662,9 +680,25 @@
       { timeout: 10000, label: 'the Failed Delivery and Return tab' }
     );
     fullClick(tab);
-    await waitFor(() => (tab.getAttribute('aria-selected') === 'true' ? true : null), { timeout: 5000, label: 'the Failed Delivery tab to open' }).catch(() => null);
+    // 22 Dec 2026: this wait used to swallow its own timeout and carry on, so
+    // a tab that never opened went unnoticed. Now it is the end of the step.
+    try {
+      await waitFor(() => (tab.getAttribute('aria-selected') === 'true' ? true : null), { timeout: 5000, label: 'the Failed Delivery tab to open' });
+    } catch (_) {
+      throw new Error(
+        'Could not open the "Failed Delivery and Return" tab on SiteGiant\'s Order Return page, so nothing was exported. ' +
+          'The extension needs an update if SiteGiant changed that page.'
+      );
+    }
     await sleep(1200);
-    return exportFromReturnPage({ startISO, endISO, menu: /^Export Failed Delivery (and|&) Return$/i, menuName: 'Export Failed Delivery and Return' });
+    return exportFromReturnPage({
+      startISO,
+      endISO,
+      menu: /^Export Failed Delivery (and|&) Return$/i,
+      menuName: 'Export Failed Delivery and Return',
+      // The dialog is titled after the tab it exports; anything else would make a Customer Return file.
+      dialogTitle: /Failed Delivery/i,
+    });
   }
 
   /**
@@ -712,7 +746,7 @@
     return { ok: true, finished: Boolean(lines), inserted: total(insertPart), updated: total(updatePart) };
   }
 
-  async function exportFromReturnPage({ startISO, endISO, menu, menuName }) {
+  async function exportFromReturnPage({ startISO, endISO, menu, menuName, dialogTitle = null }) {
     let trigger;
     try {
       trigger = await waitFor(() => document.querySelector('button[class*="group/ellipsis"]'), {
@@ -749,6 +783,14 @@
     fullClick(item);
 
     const modal = await waitForModal();
+    if (dialogTitle && !dialogTitle.test(squash(modal.innerText || modal.textContent))) {
+      const close = modal.querySelector('[aria-label="close"], .ant-modal-close');
+      if (close) fullClick(close);
+      throw new Error(
+        `SiteGiant opened the wrong export dialog ("${squash(modal.innerText || modal.textContent).slice(0, 60)}") ` +
+          `instead of "${menuName}", so nothing was exported.`
+      );
+    }
 
     // "Order return info with products". The plain "info" export has no iSKU,
     // Returned Quantity or Restored Quantity, which ProfitLens needs to cost
@@ -769,41 +811,117 @@
       { label: 'the Export link in the dialog' }
     );
     const startUrl = location.href;
+    const notices = new Map();
     fullClick(submit);
 
-    // Whether Export navigates or is an AJAX call is not known. If it is AJAX,
-    // leaving the page at once can abort the request and no export is made, so
-    // wait for the dialog to close (or the URL to change) and a beat more.
-    // Bounded: if neither happens the queue poll decides.
-    const settled = await settleAfterExport(modal, startUrl);
-    // "No record found!": SiteGiant made no file, so there is nothing to wait for.
-    const empty = Array.from(document.querySelectorAll('.ant-message, [role="alert"]')).some((el) =>
-      /No record found/i.test(el.textContent || '')
-    );
-    return { ok: true, settled, empty };
+    // Export is an AJAX call (seen live 22 Dec 2026: GET .../exportMarketplaceOrderReturn).
+    // Leaving the page at once could abort it, so wait for the dialog to close
+    // (or the URL to change) and a beat more, noting every notice on the way.
+    const settled = await settleAfterExport(modal, startUrl, { onTick: () => noteNotices(notices) });
+    noteNotices(notices);
+    const said = Array.from(notices.values());
+    // "No record found!" (a 422 from SiteGiant): no file is made, so there is nothing to wait for.
+    const empty = said.some((n) => /No record found/i.test(n.text));
+    const refused = said.find((n) => n.error && !/No record found/i.test(n.text));
+    if (refused) throw new Error(`SiteGiant refused the export: "${refused.text}". Nothing was exported.`);
+    if (!settled && !empty) {
+      throw new Error(`SiteGiant's "${menuName}" dialog stayed open after Export, and SiteGiant said nothing. Nothing was exported.`);
+    }
+    return { ok: true, settled, empty, notices: said.map((n) => n.text) };
+  }
+
+  /**
+   * SiteGiant's pop-up notices ("No record found!" sits in a red
+   * `.notification-error` for about five seconds). Read while waiting, not
+   * after: by the time a wait ends the notice can be gone.
+   */
+  function noteNotices(into) {
+    for (const el of document.querySelectorAll('.notification, .ant-message-notice, .ant-notification-notice, [role="alert"]')) {
+      const text = squash(el.textContent);
+      if (!text || into.has(text)) continue;
+      const cls = String(el.className || '');
+      into.set(text, { text: text.slice(0, 200), error: /error|fail/i.test(cls) || /^error\b/i.test(text) });
+    }
+  }
+
+  /**
+   * Whether the export dialog is still on screen.
+   *
+   * `waitForModal` returns `.ant-modal-root`, and a closed dialog leaves that
+   * root in the page at full width and zero height (seen live 22 Dec 2026), which
+   * isVisible() counts as visible. Only the `.ant-modal-wrap` inside it is
+   * hidden. Reading the root made every close look like "still open", so the
+   * "No record found!" notice had gone before anyone looked for it.
+   */
+  function dialogShown(modal) {
+    if (!modal || modal.isConnected === false) return false;
+    const wrap =
+      typeof modal.matches === 'function' && modal.matches('.ant-modal-wrap')
+        ? modal
+        : typeof modal.querySelector === 'function'
+          ? modal.querySelector('.ant-modal-wrap')
+          : null;
+    return isVisible(wrap || modal);
   }
 
   /**
    * Waits (up to `timeout` ms) for the export dialog to close or the address to
    * change, then `after` ms more so the request has left the page. Resolves with
-   * 'closed', 'navigated', or null when neither happened in time.
+   * 'closed', 'navigated', or null when neither happened in time. `onTick` runs
+   * on every look, so notices that come and go are still seen.
    */
-  async function settleAfterExport(modal, startUrl, { timeout = 10000, after = 1500 } = {}) {
+  async function settleAfterExport(modal, startUrl, { timeout = 10000, after = 1500, onTick = () => {} } = {}) {
     let how = null;
     try {
       how = await waitFor(
-        () => (location.href !== startUrl ? 'navigated' : !isVisible(modal) ? 'closed' : null),
+        () => {
+          onTick();
+          return location.href !== startUrl ? 'navigated' : !dialogShown(modal) ? 'closed' : null;
+        },
         { timeout, interval: 200, label: 'the export dialog to close' }
       );
     } catch (_) {
       return null;
     }
-    await sleep(after);
+    for (let waited = 0; waited < after; waited += 250) {
+      onTick();
+      await sleep(250);
+    }
     return how;
+  }
+
+  /**
+   * The rows of an export list, newest first: SiteGiant's own row number, its
+   * status, and the file name once there is a link. A Pending row has a number
+   * but no link, so this sees an export that has started but not finished,
+   * which the link readers above cannot.
+   */
+  async function exportList() {
+    const read = () =>
+      Array.from(document.querySelectorAll('tbody tr'))
+        .map((tr) => {
+          const cells = Array.from(tr.children);
+          const no = Number(squash(cells[0] && cells[0].textContent));
+          if (!Number.isInteger(no) || no <= 0) return null;
+          const link = Array.from(tr.querySelectorAll('a[href]')).find((a) => a.href.includes(CDN));
+          return {
+            no,
+            status: squash(cells[3] && cells[3].textContent),
+            name: link ? basename(link.href) : '',
+          };
+        })
+        .filter(Boolean);
+    try {
+      await waitFor(() => read().length > 0, { timeout: 5000, interval: 200, label: 'the export list' });
+    } catch (_) {
+      /* genuinely empty */
+    }
+    const rows = read();
+    return { rows, top: rows.reduce((max, r) => Math.max(max, r.no), 0) };
   }
   // Lets tools/test-returns-export.js exercise the wait on its own. Absent in
   // the browser: only that test's sandbox sets the flag.
-  if (window.__sgDlWantsTestHook) window.__sgDlTest = { settleAfterExport };
+  if (window.__sgDlWantsTestHook) window.__sgDlTest = { settleAfterExport, dialogShown, noteNotices };
 
   /* ------------------------------------------------------------------ *
    * Batch Edit — the stock & cost export.
@@ -870,6 +988,8 @@
         return { rows: await failedQueue(), pending: pendingCount() };
       case 'failedSubmit':
         return failedSubmit(msg);
+      case 'exportList':
+        return exportList();
       case 'returnsSync':
         return returnsSync();
       case 'batchQueue':

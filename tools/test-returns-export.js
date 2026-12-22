@@ -311,6 +311,113 @@ function bootWorker() {
     check('settle: URL change -> "navigated"', how === 'navigated', `how ${how}`);
   }
 
+  // --- 22 Dec 2026: a closed dialog leaves a full-width, zero-height root ---
+  {
+    const page = bootContent({ links: [], fastClock: true });
+    const { dialogShown, noteNotices } = page.context.window.__sgDlTest;
+    const wrap = fakeModal();
+    const root = {
+      isConnected: true,
+      // What SiteGiant leaves after closing: 1905 x 0, which isVisible() calls visible.
+      getBoundingClientRect: () => ({ width: 1905, height: 0, left: 0, top: 0 }),
+      matches: (sel) => sel !== '.ant-modal-wrap',
+      querySelector: (sel) => (sel === '.ant-modal-wrap' ? wrap : null),
+    };
+    const openNow = dialogShown(root);
+    wrap.open = false;
+    check('dialog: the root left behind after closing reads as closed', openNow === true && dialogShown(root) === false, `open ${openNow}, after ${dialogShown(root)}`);
+    check('dialog: a dialog taken out of the page reads as closed', dialogShown({ isConnected: false, getBoundingClientRect: () => ({ width: 9, height: 9 }) }) === false, 'still shown');
+
+    const doc = page.context.document;
+    const all = doc.querySelectorAll;
+    doc.querySelectorAll = (sel) =>
+      /\.notification/.test(sel) ? [{ className: 'notification notification-error', textContent: ' No record found! ' }] : all(sel);
+    const seen = new Map();
+    noteNotices(seen);
+    doc.querySelectorAll = all;
+    const n = Array.from(seen.values());
+    check('notices: SiteGiant\'s red "No record found!" is caught', n.length === 1 && n[0].text === 'No record found!' && n[0].error === true, JSON.stringify(n));
+  }
+
+  // --- the Failed Delivery tab must really open -----------------------------
+  {
+    const page = bootContent({ links: [], fastClock: true });
+    const ctx = page.context;
+    ctx.MouseEvent = class {
+      constructor(type) {
+        this.type = type;
+      }
+    };
+    const tab = {
+      textContent: 'Failed Delivery and Return',
+      getBoundingClientRect: () => ({ width: 100, height: 30, left: 0, top: 0 }),
+      getAttribute: (a) => (a === 'aria-selected' ? 'false' : null),
+      dispatchEvent() {},
+      click() {},
+    };
+    const all = ctx.document.querySelectorAll;
+    ctx.document.querySelectorAll = (sel) => (sel === '[role="tab"]' ? [tab] : all(sel));
+    const out = await Promise.race([
+      page({ type: 'failedSubmit', startISO: '2026-11-23T00:00:00+08:00', endISO: '2026-12-22T00:00:00+08:00' }),
+      new Promise((r) => setTimeout(() => r({ hung: true }), 5000)),
+    ]);
+    check(
+      'failedSubmit stops loudly when the tab will not open, and exports nothing',
+      !out.hung && /Could not open the "Failed Delivery and Return" tab/.test(out.error || '') && /nothing was exported/.test(out.error || ''),
+      JSON.stringify(out)
+    );
+  }
+
+  // --- the queue wait fails fast when SiteGiant made nothing ----------------
+  {
+    const worker = bootWorker();
+    const run = async (lists, opts) => {
+      worker(`globalThis.__lists = ${JSON.stringify(lists)}; globalThis.__calls = [];`);
+      worker(`sendToContent = async (_tab, msg) => {
+        __calls.push(msg.type);
+        if (msg.type === 'failedQueue') return { rows: __lists.queue };
+        if (msg.type === 'exportList') return __lists.list;
+        return { ok: true, refreshed: true };
+      }`);
+      worker('chrome = new Proxy({}, { get: () => { throw new Error("reloaded the tab"); } })');
+      const t0 = Date.now();
+      let error = null;
+      let row = null;
+      try {
+        worker(`globalThis.__opts = ${JSON.stringify({ command: 'failedQueue', refresh: 'button', ...opts })}; __opts.before = new Set(); __opts.since = Date.now();`);
+        row = await worker('pollForNewExport(1, __opts)');
+      } catch (err) {
+        error = err.message;
+      }
+      return { error, row, ms: Date.now() - t0, calls: worker('__calls.slice()') };
+    };
+
+    let r = await run({ queue: [], list: { rows: [{ no: 56, status: 'Completed', name: 'Customer_Return_3359_x.xlsx' }], top: 56 } }, {
+      listedAbove: 56, noRowMs: -1, timeoutMs: 120000, marker: 'Failed_Delivery_Return_', noRowMessage: 'SiteGiant made no Failed Delivery export for orders 2026-11-23 to 2026-12-22',
+    });
+    check('poll: no new row at all -> the clear sentence at once, not two minutes of reloads', r.error && /made no Failed Delivery export for orders 2026-11-23 to 2026-12-22/.test(r.error) && r.ms < 1000, JSON.stringify(r));
+
+    r = await run({ queue: [], list: { rows: [{ no: 57, status: 'Completed', name: 'Customer_Return_3359_y.xlsx' }], top: 57 } }, {
+      listedAbove: 56, noRowMs: 60000, timeoutMs: 120000, marker: 'Failed_Delivery_Return_',
+    });
+    check('poll: SiteGiant built a Customer Return file instead -> says so', r.error && /different export \(Customer_Return_3359_y\.xlsx\)/.test(r.error) && r.ms < 1000, JSON.stringify(r));
+
+    r = await run({ queue: [], list: { rows: [{ no: 57, status: 'Pending', name: '' }], top: 57 } }, {
+      listedAbove: 56, noRowMs: -1, timeoutMs: 2500, marker: 'Failed_Delivery_Return_',
+    });
+    check(
+      'poll: a Pending row is waited for with the Refresh button, never a reload',
+      r.error && /still building/.test(r.error) && r.calls.includes('batchRefresh') && !/reloaded/.test(r.error),
+      JSON.stringify(r)
+    );
+
+    const fresh = `Failed_Delivery_Return_3359_22-12-2026-${Math.floor(Date.now() / 1000)}.xlsx`;
+    r = await run({ queue: [{ name: fresh, url: 'u' }], list: { rows: [{ no: 57, status: 'Completed', name: fresh }], top: 57 } }, {
+      listedAbove: 56, noRowMs: -1, timeoutMs: 120000, marker: 'Failed_Delivery_Return_',
+    });
+    check('poll: the new Failed file is returned', !r.error && r.row && r.row.name === fresh, JSON.stringify(r));
+  }
+
   // --- the content script asks for productInfo, in source ------------------
   const src = fs.readFileSync(path.join(ROOT, 'content', 'sitegiant.js'), 'utf8');
   check(

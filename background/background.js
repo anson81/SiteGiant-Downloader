@@ -402,8 +402,9 @@ async function ensureSiteGiantTab() {
  * then filed under today and pushed as today's costs. Each candidate must also
  * say, in its own filename, that it was built after we pressed the button.
  * ------------------------------------------------------------------ */
-async function pollForNewExport(tabId, { command, before, refresh, since, timeoutMs = 120000 }) {
+async function pollForNewExport(tabId, { command, before, refresh, since, timeoutMs = 120000, listedAbove = null, noRowMs = 20000, noRowMessage = '', marker = null }) {
   const deadline = Date.now() + timeoutMs;
+  const noRowBy = Date.now() + noRowMs;
   const notBefore = (since || Date.now()) - CLOCK_SLACK_MS;
 
   for (;;) {
@@ -417,6 +418,23 @@ async function pollForNewExport(tabId, { command, before, refresh, since, timeou
       return !built || built >= notBefore;
     });
     if (fresh) return fresh;
+
+    // `listedAbove`: the highest row number in the export list before we
+    // pressed Export. SiteGiant lists a request at once, as Pending, so a run
+    // that sees no higher number soon has nothing to wait for. Before 22 Dec
+    // 2026 this case reloaded the page for two minutes and then said "still
+    // building", for an export that was never made.
+    if (listedAbove !== null) {
+      const { rows: listed } = await sendToContent(tabId, { type: 'exportList' });
+      const added = listed.filter((r) => r.no > listedAbove);
+      if (!added.length && Date.now() > noRowBy) throw new Error(noRowMessage || 'SiteGiant made no export');
+      const done = added.length && added.every((r) => r.name);
+      if (done && marker && !added.some((r) => r.name.includes(marker))) {
+        throw new Error(
+          `SiteGiant made a different export (${added.map((r) => r.name).join(', ')}) instead of the ${marker.replace(/_+$/, '').replace(/_/g, ' ')} file`
+        );
+      }
+    }
 
     if (Date.now() > deadline) {
       throw new Error('SiteGiant is still building the export — try again in a minute');
@@ -650,6 +668,11 @@ async function runFailedDelivery(tabId, settings) {
   return { windows, days: FAILED_DELIVERY_DAYS * FAILED_DELIVERY_WINDOWS };
 }
 
+/** A date as YYYY-MM-DD on the browser's own (Malaysian) calendar. */
+function localISO(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 /** One month of orders, `index` months back (0 = the last 30 days, ending today). */
 async function exportFailedWindow(tabId, settings, index, synced) {
   await navigate(tabId, RETURNS_QUEUE_URL);
@@ -669,6 +692,7 @@ async function exportFailedWindow(tabId, settings, index, synced) {
   }
 
   const before = new Set(rows.map((r) => r.name));
+  const { top: listedAbove } = await sendToContent(tabId, { type: 'exportList' });
   const end = addDays(new Date(), -index * days);
   const start = addDays(end, -(days - 1));
 
@@ -685,7 +709,21 @@ async function exportFailedWindow(tabId, settings, index, synced) {
   if (submitted?.empty) return { empty: true, days, index };
 
   await navigate(tabId, RETURNS_QUEUE_URL);
-  const row = await pollForNewExport(tabId, { command: 'failedQueue', before, refresh: 'reload', since, timeoutMs: 120000 });
+  // The queue has its own Refresh button, which re-reads the list in place;
+  // no more reloading the whole tab every two seconds.
+  const row = await pollForNewExport(tabId, {
+    command: 'failedQueue',
+    before,
+    refresh: 'button',
+    since,
+    timeoutMs: 120000,
+    listedAbove,
+    noRowMs: 20000,
+    marker: 'Failed_Delivery_Return_',
+    noRowMessage:
+      `SiteGiant made no Failed Delivery export for orders ${localISO(start)} to ${localISO(end)} ` +
+      '(no new row in its Exported list), so the extension stopped instead of waiting',
+  });
   if (index === 0) await chrome.storage.local.set({ lastFailedDeliveryExport: { name: row.name, days } });
   return { ...row, reused: false, days, index };
 }
