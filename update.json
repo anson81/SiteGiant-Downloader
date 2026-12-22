@@ -1,7 +1,8 @@
 {
-  "version": "1.16.1",
+  "version": "1.16.2",
   "notes": [
-    "Orders download works again: SiteGiant changed its export window on 16 Dec, and the extension now picks \"Order info with products\" there again."
+    "Failed deliveries no longer keep reloading SiteGiant for two minutes: an empty month is recognised in seconds, and if SiteGiant makes no export the popup says so straight away.",
+    "The date picker reliably picks the start date for older months."
   ],
   "files": [
     "README.md",
